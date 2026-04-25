@@ -1,0 +1,18 @@
+# Debate transcripts (user-generated; not part of the plugin)
+debates/*
+!debates/.gitkeep
+
+# OS noise
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editor noise
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Local Claude Code project state (don't ship per-project settings)
+.claude/settings.local.json

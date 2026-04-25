@@ -1,0 +1,25 @@
+{
+  "name": "claude-debate",
+  "displayName": "Multi-Agent Debate",
+  "version": "0.1.0",
+  "description": "Run a structured N-persona debate (2–10 agents) on any topic, with rebuttals, cross-examination, and a final synthesis. Zero API key required — uses Claude Code's built-in Agent tool to spawn parallel subagents in your existing session.",
+  "author": {
+    "name": "Puspak Agasti",
+    "url": "https://github.com/puspak2n"
+  },
+  "homepage": "https://github.com/puspak2n/claude-debate",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/puspak2n/claude-debate"
+  },
+  "license": "MIT",
+  "keywords": [
+    "claude-code",
+    "claude-code-plugin",
+    "multi-agent",
+    "debate",
+    "subagents",
+    "orchestration",
+    "decision-making"
+  ]
+}
