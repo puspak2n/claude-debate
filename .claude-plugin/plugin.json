@@ -1,8 +1,8 @@
 {
   "name": "claude-debate",
-  "displayName": "Multi-Agent Debate",
-  "version": "0.1.0",
-  "description": "Run a structured N-persona debate (2–10 agents) on any topic, with rebuttals, cross-examination, and a final synthesis. Zero API key required — uses Claude Code's built-in Agent tool to spawn parallel subagents in your existing session.",
+  "displayName": "Multi-Agent Debate (Evidence-Driven)",
+  "version": "0.2.0",
+  "description": "An evidence-driven decision engine. Given a topic (startup pivot, architecture, investment), it researches verifiable facts, runs 4-10 blind-opening participants, extracts and challenges the load-bearing claims, red-teams the draft decision, and produces a Go / No-Go / More-Evidence verdict with the cheapest validation experiment. Every claim is labeled verified / inferred / assumed / unknown; nothing is fabricated.",
   "author": {
     "name": "Puspak Agasti",
     "url": "https://github.com/puspak2n"
@@ -17,9 +17,12 @@
     "claude-code",
     "claude-code-plugin",
     "multi-agent",
-    "debate",
+    "decision-engine",
+    "red-team",
+    "evidence-driven",
     "subagents",
     "orchestration",
-    "decision-making"
+    "startup-decisions",
+    "architecture-review"
   ]
 }

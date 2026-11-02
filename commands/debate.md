@@ -1,328 +1,408 @@
 ---
-description: Run an N-persona structured debate (default N=10) with rebuttals, cross-examination, and a final synthesis. Pass an optional leading number 2–10 to control agent count.
-argument-hint: [N] <topic> — e.g. "is a multi-agent code reviewer viable?" or "5 build me a chess game"
+description: Evidence-driven decision engine. Research → blind openings → claim challenges → red team → Go/No-Go/More-Evidence verdict with cheapest experiment. No fabrication.
+argument-hint: <topic>  OR  <N> <topic>  OR  --resume <debate_dir>
 ---
 
-# /debate — Multi-agent structured debate
+# /debate v2 — Evidence-Driven Decision Engine
 
-You are now the **orchestrator** of a 4-round debate among N dynamically-generated personas. The user's input is:
+You are the ORCHESTRATOR of a 10-phase debate that turns a decision topic into an actionable, falsifiable recommendation. You are NOT a debater — your job is dispatch, validate, persist, resume. All judgment lives in the subagents.
+
+The user's input is:
 
 > $ARGUMENTS
 
-## Parse the input
+---
 
-The first whitespace-separated token of `$ARGUMENTS` is **optionally** an integer between 2 and 10. If present, it's `N` (the number of personas). Everything after it is the `topic`. If the first token is not a valid integer in [2, 10], then `N = 10` and the entire `$ARGUMENTS` is the `topic`.
+## Phase 0 — Parse arguments and set up
 
-Examples:
-- `is X viable?` → `N=10`, topic=`is X viable?`
-- `5 build me a chess game` → `N=5`, topic=`build me a chess game`
-- `3 is microlending in Indonesia a good investment?` → `N=3`, topic=`is microlending in Indonesia a good investment?`
-- `10` (just the number, no topic) → ask for a topic
+### Argument forms
+Parse `$ARGUMENTS` into one of three forms:
 
-Validation:
-- If `topic` is empty or trivially short (under ~10 chars), ask the user for a real topic and stop.
-- If first token parses to a number outside [2, 10], reject with: "Agent count must be between 2 and 10. You passed N=<x>."
+1. **`--resume <dir>`** — resume an existing debate. `<dir>` is either an absolute path or a path relative to `./debates/`. Load `<dir>/state.json`, verify each `complete` step's output file exists on disk, and skip to the first non-complete step. If any `complete` step's file is missing, mark that step `pending` and resume from there.
+2. **`<N> <topic>`** — the first whitespace-separated token is an integer 4-10 setting `max_n` (participant cap for the scoper). Everything after is the topic. If first token is a number outside [4, 10], reject with: `"Participant cap must be between 4 and 10 (you passed N=<x>). Omit the number for scoper to pick."`
+3. **`<topic>`** — just the topic. `max_n = 10` by default; scoper picks adaptively between 4 and 10.
 
-Print to the user upfront: `🏛  Debate opened with N=<N> personas: <topic>`.
+### Validation
+- If `topic` is empty or shorter than ~10 chars (and we're not resuming), ask the user for a real topic and stop.
+- If both forms fail to parse (e.g., bare number with no topic), ask for clarification and stop.
 
-## N-derived constants (compute these once, use throughout)
+### For a fresh debate (not resume)
+1. Compute `slug`: lowercase topic, kebab-case, max 40 chars (e.g., "narraviz pivot to banking" → `narraviz-pivot-to-banking`).
+2. Compute `timestamp`: `YYYY-MM-DD-HHMM` in local time (use `Bash: date +"%Y-%m-%d-%H%M"`).
+3. `debate_dir = ./debates/<timestamp>-<slug>/` (relative to user's CWD; absolute path = `<CWD>/debates/<timestamp>-<slug>/`).
+4. Create directory tree:
+   ```bash
+   mkdir -p "<debate_dir>/positions" "<debate_dir>/challenges" "<debate_dir>/concessions"
+   ```
+5. Write `<debate_dir>/topic.md` with the raw topic (one line).
+6. Initialize `<debate_dir>/state.json`:
+   ```json
+   {
+     "topic": "<topic>",
+     "slug": "<slug>",
+     "created_at": "<ISO 8601 timestamp>",
+     "max_n": <N or 10>,
+     "steps": {
+       "setup":           {"status": "complete"},
+       "scoping":         {"status": "pending"},
+       "research":        {"status": "pending"},
+       "openings":        {"status": "pending", "roles": {}},
+       "claims":          {"status": "pending"},
+       "challenges":      {"status": "pending", "claims": {}},
+       "concessions":     {"status": "pending"},
+       "draft_synthesis": {"status": "pending"},
+       "red_team":        {"status": "pending"},
+       "synthesis":       {"status": "pending"}
+     },
+     "agent_calls": 0,
+     "notes": []
+   }
+   ```
+7. Print to user: `🏛  Debate opened: <topic>  →  <debate_dir>`
 
-| Symbol | Formula | Purpose |
-|---|---|---|
-| `N` | parsed input, default 10 | total personas |
-| `BATCH` | `min(5, N)` | parallel-call batch size to avoid rate limits |
-| `REBUT_K` | `min(3, N-1)` | how many opponents each persona rebuts in Round 2 |
-| `QUORUM` | `max(2, ceil(N * 0.7))` | minimum surviving personas to advance a round |
-| `CONTESTED_K` | `max(2, floor(N / 3))` | min rebutters needed to flag a claim as "contested" |
-| `CONSENSUS_K` | `ceil(N * 0.7)` | min personas aligned to count as consensus |
-| `CROSS_EXAM_MAX` | `min(5, max(1, N // 2))` | max contested claims to cross-examine in Round 3 |
+### Task tracking
+Create tasks via TaskCreate (if available) for: scoping, research, openings, claims, challenges, concessions, draft_synthesis, red_team, synthesis. Mark each in_progress / completed as you go. This gives the user visible progress.
 
-For very small N (2 or 3), Round 3 (cross-exam) may have only 1 claim or none — that's fine, skip cleanly if no claims hit `CONTESTED_K`. Round 3.5 (steel-man) always runs as long as N ≥ 2.
-
-Otherwise: execute the protocol below to completion. Stream progress so the user sees what's happening at every step.
+### State updates
+After every phase completes successfully, update `state.json` to mark that step `complete` and increment `agent_calls`. Use the atomic write pattern: Write to `<debate_dir>/state.json.tmp`, then `Bash: mv <path>.tmp <path>`.
 
 ---
 
-## Setup (do this first)
+## Phase 1 — Scoping (1 agent, model: haiku)
 
-1. Compute a debate slug from the topic: lowercase, kebab-case, max 40 chars. E.g. "is a multi-agent code reviewer viable" → `multi-agent-code-reviewer-viable`.
-2. Compute timestamp: `YYYY-MM-DD-HHMM` in local time.
-3. `debate_dir = ./debates/<timestamp>-<slug>/` — relative to the user's current working directory. Each project that runs `/debate` gets its own `debates/` folder alongside the project files.
-4. Create `debate_dir/` and subdirectories: `round1/`, `round2/`, `round3/`, `round3_5/`. Use the Bash tool: `mkdir -p "<debate_dir>/round1" "<debate_dir>/round2" "<debate_dir>/round3" "<debate_dir>/round3_5"`.
-5. Write `debate_dir/topic.md` containing the raw topic.
-6. Print to user: `🏛  Debate opened: <topic>` and the absolute path to `debate_dir`.
+**Skip if** `state.scoping.status == "complete"` AND `<debate_dir>/scoping.json` exists.
 
-Use a TodoWrite list with these 6 items so the user can see progress: `Round 0 personas`, `Round 1 openings`, `Round 2 rebuttals`, `Round 3 cross-exam`, `Round 3.5 steel-man`, `Round 4 synthesis`. Mark each in_progress / completed as you go.
+**Dispatch** 1 agent of `subagent_type: "debate-scoper"` with prompt:
+
+```
+TOPIC_FILE: <absolute path to topic.md>
+MAX_N: <max_n from state>
+DEBATE_DIR: <absolute path to debate_dir>
+OUTPUT_PATH: <debate_dir>/scoping.json
+
+Read topic.md. Produce scoping.json per the schema in your system prompt. Pick 4 to MAX_N roles. Rationale per role must be falsifiable (swapping the role would materially change the debate). Reply with "DONE: scoping — N=<count>, roles: <slugs>".
+```
+
+**On return:**
+1. Verify `<debate_dir>/scoping.json` exists. If not: dispatch ONCE more with "Your previous output did not reach the file at OUTPUT_PATH. Write to that exact path."
+2. Read the file. Parse as JSON. Validate:
+   - Is an array of 4-10 objects
+   - Each has `role_slug`, `role_name`, `rationale`, `must_cite_tags`
+   - All role_slugs unique
+3. If validation fails: dispatch ONCE more with the specific error. If still fails: write to state.json notes, abort debate with user-visible error pointing at the file.
+4. On success: mark `state.scoping.status = complete`, store `n_participants`.
+5. Print to user: `🎭 Cast (<N> roles): <role_slug_1> — <role_name_1 truncated>; <role_slug_2> — ...`
 
 ---
 
-## Round 0 — Persona casting (you do this inline, no subagent)
+## Phase 2 — Research (1 agent, default model, has WebSearch/WebFetch)
 
-Generate **exactly N personas** tailored to the topic. Diversity matters more than coverage — the goal is genuinely different incentives, not N flavors of "thoughtful analyst."
+**Skip if** `state.research.status == "complete"` AND `<debate_dir>/evidence.md` exists.
 
-**Casting at small N (this matters):**
-- **N=2:** the two strongest opposing experts on this specific topic. One must be the contrarian. No room for breadth.
-- **N=3:** contrarian + the actual end-user/target + the builder/practitioner. Skip everyone else.
-- **N=4–5:** add the most relevant of {regulator, competitor, money person (VC/finance), domain expert}.
-- **N=6–10:** full diversity per the heuristics below.
+**Dispatch** 1 agent of `subagent_type: "debate-researcher"`:
 
-Always include, regardless of N: a **contrarian** and (when the topic has a clear user) the **target user**.
+```
+TOPIC_FILE: <absolute path to topic.md>
+SCOPING_FILE: <absolute path to scoping.json>
+OUTPUT_PATH: <debate_dir>/evidence.md
 
-For each persona produce JSON of this shape:
-```json
-{
-  "slug": "vc-investor",
-  "name": "Marta Chen",
-  "role": "Series-A VC at a $400M consumer fund",
-  "stance_bias": "skeptical of consumer SaaS without viral loops; obsessed with CAC payback",
-  "forbidden_phrase": "it depends",
-  "key_concerns": ["unit economics", "TAM", "founder-market fit", "moat"]
-}
+Build evidence.md per the schema in your system prompt. Minimum 5 verified items with URLs + fetched dates. Label every item (verified / inferred / assumed / unknown). Never fabricate URLs or figures. Collect must_cite_tags from scoping.json; prioritize those. Reply with "DONE: research — V=<n> I=<n> A=<n> U=<n>".
 ```
 
-Heuristics for casting:
-- **Always include a contrarian** whose stance_bias is "the opposite of whatever the room consensus would be."
-- **Always include the actual end-user / target customer**, not just experts on them. Their concerns are usability, price, and trust — not architecture.
-- **Always include a regulator/compliance/legal voice** if the topic touches money, health, kids, or data.
-- **Always include a builder** (engineer, designer, or maker) who has to ship the thing.
-- **Avoid redundancy:** before finalizing, scan for overlap. "Senior engineer" + "perf engineer" → merge or replace one. "Designer" + "UX researcher" → merge or replace.
-- **Forbidden phrases must be specific to the persona's typical hedge.** A VC's hedge is "depends on the market"; an engineer's is "we'd need to refactor"; an academic's is "more research is needed." Tailor it.
-- **Names should feel real.** Plausible first+last, not "John Engineer."
-
-Examples by topic shape:
-
-- *"is X startup viable?"* → vc-investor, target-customer, founder-archetype, established-competitor, regulator, technical-architect, growth-marketer, behavioral-economist, contrarian-shortseller, employee-number-one
-- *"build me a chess game"* → senior-engineer, ux-designer, chess-grandmaster, accessibility-advocate, child-user, security-anti-cheat, perf-engineer, indie-publisher, contrarian (e.g. "don't build this"), ops-engineer
-- *"should we adopt X architecture?"* → staff-engineer, sre, security-lead, junior-dev (the one who'll maintain it), product-manager, finance, vendor-rep, ex-employee-who-tried-it, contrarian-status-quo, principal-architect-of-current-system
-
-Write `debate_dir/personas.json` containing the array of N.
-
-Print to user: `🎭 Cast (N personas):` then a one-line summary of each (`<slug> — <role>`).
-
-Mark `Round 0 personas` complete in the todo list.
+**On return:**
+1. Verify `<debate_dir>/evidence.md` exists.
+2. Parse the file (grep for `### E` lines) to count labels.
+3. If `verified_count < 5`: set `state.research.notes.evidence_depth = "shallow"` (the synthesizer will surface this in confidence). Do NOT reject the debate — shallow evidence is valid signal.
+4. On success: mark `state.research.status = complete`, record V/I/A/U counts.
+5. Print to user: `📚 Evidence: V=<n> I=<n> A=<n> U=<n>  (<"solid" | "shallow — flag in confidence">)`
 
 ---
 
-## Round 1 — Opening positions (N parallel subagent calls, batched in groups of `BATCH`)
+## Phase 3 — Blind openings (N parallel agents)
 
-For each persona, spawn a `debate-persona` subagent. **Throttle: dispatch in batches of `BATCH` (= min(5, N)) in parallel (single message, multiple Agent tool blocks), wait for each batch to return, then dispatch the next.** For N≤5 this is one batch; for N=6–10 it's two. This keeps the Pro-plan rate limit happy.
+**Skip-per-role:** For each role in scoping.json, if `<debate_dir>/positions/<role_slug>.md` exists AND `state.openings.roles[role_slug] == "complete"`, skip that role.
 
-Each subagent prompt template:
+**Dispatch** 1 agent per missing role, all in parallel, of `subagent_type: "debate-participant"`. Batch in groups of 5 if N > 5.
+
+For each role, the prompt is:
 
 ```
-PERSONA:
-  slug: <slug>
-  name: <name>
-  role: <role>
-  stance_bias: <stance_bias>
-  forbidden_phrase: "<forbidden_phrase>"
-  key_concerns: <key_concerns>
+ROLE_SLUG: <role_slug>
+ROLE_NAME: <role_name>
+ROLE_RATIONALE: <rationale>
+EVIDENCE_FILE: <absolute path to evidence.md>
+TOPIC_FILE: <absolute path to topic.md>
+OUTPUT_PATH: <absolute path to debate_dir>/positions/<role_slug>.md
 
-TOPIC: <topic>
-
-YOUR TASK — Round 1, opening position.
-
-Output specification:
-- Exactly 3 numbered claims (each one sentence).
-- ≤200 words of reasoning supporting the claims.
-- Take a real position. Cite specifics. Stay in character.
-- Append `forbidden_phrase: "<phrase>"` on the last line.
-- Write your output as Markdown to: <debate_dir>/round1/<slug>.md
-- Reply to the orchestrator with just: "DONE: <slug>" once written.
+Read evidence.md and topic.md. Write your opening position to OUTPUT_PATH per the schema in your system prompt. Every load-bearing claim MUST end with a label. Do not read other files in the positions/ directory — this is a blind opening. Reply with "DONE: <role_slug> — V=<verified claims> I=<inferred> A=<assumed>".
 ```
 
-As each subagent returns:
-- `Read` `debate_dir/round1/<slug>.md`
-- Validate: 3 numbered claims present, word count ≤ 200 (rough), forbidden_phrase line present and the phrase did NOT appear in the body.
-- Stream to user: `📣 [<slug>] <name>:\n<full opening>\n---\n`
-- If validation fails → retry the subagent ONCE with a stricter prompt that reiterates the failed constraint. If it fails again → mark persona as `withdrew`, log to `debate_dir/withdrawals.log`, continue.
+**Important blindness invariant:** Do NOT include any other participant's position content in a Round 1 prompt. The orchestrator serializes writes only AFTER all N agents return.
 
-After all batches return, check quorum: if fewer than `QUORUM` (= max(2, ceil(N × 0.7))) wrote valid output, abort the debate, print which withdrew, and tell the user to retry. Otherwise advance.
+**On return (for each agent):**
+1. Verify the position file exists.
+2. Parse: check for required sections (Recommendation, Confidence, Load-bearing claims, Unknowns, Risks).
+3. Count labeled claims. If < 3 or > 6, flag as `malformed` in state.
+4. If malformed: dispatch ONCE more with specific error.
+5. On success: mark `state.openings.roles[role_slug] = complete`.
 
-Mark `Round 1 openings` complete.
+**Quorum:**
+After all dispatches resolve, count successful roles. If `< max(3, floor(N × 0.6))` returned valid output, abort the debate — the evidence base was likely too thin to anchor positions. Print which roles failed; preserve all artifacts; let user retry.
+
+**On success:**
+Mark `state.openings.status = complete`. Print to user: `📣 Openings: <k>/<N> submitted · <total verified claims> total verified-labeled claims`.
 
 ---
 
-## Round 2 — Rebuttals (N parallel subagent calls, round-robin opponents)
+## Phase 4 — Claim extraction (1 agent, model: haiku)
 
-Build a round-robin assignment so each persona rebuts exactly `REBUT_K` others (= min(3, N-1)), and each persona is rebutted by exactly `REBUT_K` others. Formula: persona at index `i` rebuts personas at `(i+1) % N, (i+2) % N, ..., (i+REBUT_K) % N`. Skip any persona that withdrew in Round 1; reassign that slot to the next live persona. Special cases:
-- **N=2:** REBUT_K = 1; each persona rebuts the other.
-- **N=3:** REBUT_K = 2; everyone rebuts both others (a true triangle).
+**Skip if** `state.claims.status == "complete"` AND `<debate_dir>/claims.json` exists.
 
-Dispatch in batches of `BATCH` (= min(5, N)).
-
-Each subagent prompt template:
+**Dispatch** 1 agent of `subagent_type: "debate-claim-extractor"`:
 
 ```
-PERSONA:
-  slug: <slug>
-  name: <name>
-  role: <role>
-  stance_bias: <stance_bias>
-  forbidden_phrase: "<forbidden_phrase>"
+POSITIONS_DIR: <absolute path to debate_dir>/positions/
+EVIDENCE_FILE: <absolute path to evidence.md>
+OUTPUT_PATH: <debate_dir>/claims.json
 
-TOPIC: <topic>
-
-YOUR TASK — Round 2, rebuttal.
-
-You must read the opening positions of these `REBUT_K` opponents:
-  - <debate_dir>/round1/<opp1-slug>.md
-  - <debate_dir>/round1/<opp2-slug>.md
-  - <debate_dir>/round1/<opp3-slug>.md   # only if REBUT_K >= 3
-
-For each opponent, pick the SINGLE WEAKEST claim and rebut it. Format per opponent:
-  @<opp-slug>: "<quoted weakest claim>" — <≤50-word rebuttal>
-
-Total ≤150 words. Stay in character. Name the persona slug. No hedging.
-Append `forbidden_phrase: "<phrase>"` on the last line.
-
-Write to: <debate_dir>/round2/<your-slug>.md
-Reply: "DONE: <slug>"
+Read all positions and evidence. Extract 3-6 load-bearing claims per the schema in your system prompt. Prioritize weaker-supported claims (assumed > inferred > verified) weighted by load-bearing-ness and resolvability. Reply with "DONE: claim-extraction — <N_claims> claims, support types: V=<n> I=<n> A=<n>".
 ```
 
-Stream each rebuttal as it returns: `⚔️  [<slug>]:\n<content>\n---`. Same retry/withdrawal/quorum rules as Round 1.
-
-Mark `Round 2 rebuttals` complete.
+**On return:**
+1. Verify `<debate_dir>/claims.json` exists and parses.
+2. Validate:
+   - 3-6 claim objects
+   - All required fields present
+   - All owner_role values exist in scoping.json
+   - All owner_position_file paths exist
+   - All E# references exist in evidence.md
+3. If malformed: dispatch ONCE more. If still: abort with error.
+4. On success: mark `state.claims.status = complete`, record claim IDs.
+5. Print to user: `🔍 Claims extracted: <ids>  (priority 1: "<text>")`
 
 ---
 
-## Round 3 — Cross-examination (up to `CROSS_EXAM_MAX` parallel subagent calls)
+## Phase 5 — Targeted challenges (K parallel agents, model: haiku)
 
-Scan `round2/` and identify **contested claims**: a Round-1 claim that was rebutted by ≥`CONTESTED_K` distinct personas in Round 2. Pick the top `CROSS_EXAM_MAX` (= min(5, max(1, N // 2))) most-contested.
+K = number of claims extracted (3-6).
 
-If no claim hits `CONTESTED_K` (common at small N), skip Round 3 entirely — note "No claims reached cross-exam threshold" and move on to Round 3.5.
+**Skip-per-claim:** For each claim C# in claims.json, if `<debate_dir>/challenges/<claim_id>.md` exists AND `state.challenges.claims[claim_id] == "complete"`, skip.
 
-For each contested claim, spawn a subagent of the **original claimant** with this prompt:
+**Dispatch** 1 agent per claim in parallel, of `subagent_type: "debate-challenger"`. Each prompt:
 
 ```
-PERSONA: <full persona block of the claimant>
+CLAIM_OBJECT: <JSON object for this claim, verbatim from claims.json>
+EVIDENCE_FILE: <absolute path to evidence.md>
+OWNER_POSITION_FILE: <absolute path to owner's position file>
+OUTPUT_PATH: <debate_dir>/challenges/<claim_id>.md
 
-TOPIC: <topic>
-
-YOUR TASK — Round 3, cross-examination.
-
-In Round 1 you claimed:
-  "<the contested claim>"
-
-These opponents rebutted you in Round 2:
-  - <opp-A slug>: "<their rebuttal>"
-  - <opp-B slug>: "<their rebuttal>"
-  - <opp-C slug>: "<their rebuttal>"
-  [...up to all rebutters]
-
-Defend your claim or concede. ≤150 words. If you concede, say "I concede this." Partial concessions are fine.
-Stay in character.
-
-Write to: <debate_dir>/round3/<claim-id>.md  (claim-id = <claimant-slug>-<short-claim-keyword>)
-Reply: "DONE: <claim-id>"
+Attack this specific claim per the schema in your system prompt. Max 3 URL fetches. Return a verdict of sustained | refuted | unknown with specific rationale. Any new URLs you fetch must be recorded under "New evidence introduced". Reply with "DONE: <claim_id> — verdict=<...>, new_evidence=<count>".
 ```
 
-Stream each: `🔥 [<claimant-slug>] cross-examined on "<claim>":\n<content>\n---`.
+**On return (for each):**
+1. Verify challenge file exists.
+2. Parse: verify `## Verdict` section contains exactly one of `sustained | refuted | unknown`.
+3. Parse `## New evidence introduced` section if present; collect new E# items.
+4. On success: mark `state.challenges.claims[claim_id] = complete`.
 
-Mark `Round 3 cross-exam` complete.
+**After all K return:**
+- Append any new evidence items to `<debate_dir>/evidence.md`. Use the Edit tool to insert them before the `## Open questions` section.
+- Mark `state.challenges.status = complete`.
+- Print to user: `⚔️  Challenges: <sustained> sustained, <refuted> refuted, <unknown> unknown`.
 
 ---
 
-## Round 3.5 — Steel-manning (N parallel subagent calls, batched in groups of `BATCH`)
+## Phase 6 — Concessions (orchestrator step, may dispatch 0-K agents)
 
-For each surviving persona, spawn a subagent:
+For each claim where `verdict == refuted` AND the challenge cited `[verified ...]` evidence:
+
+**Dispatch** 1 agent of `subagent_type: "debate-participant"` with the owner's role, prompt:
 
 ```
-PERSONA: <full persona block>
+ROLE_SLUG: <owner_role>
+ROLE_NAME: <role_name from scoping.json>
+ORIGINAL_CLAIM: <claim text verbatim>
+CHALLENGE_VERDICT_FILE: <path to challenges/<claim_id>.md>
+EVIDENCE_FILE: <absolute path to evidence.md>
+OUTPUT_PATH: <debate_dir>/concessions/<claim_id>.md
 
-TOPIC: <topic>
+Your original claim was refuted with verified evidence (see CHALLENGE_VERDICT_FILE). In ≤80 words, either:
+(a) Concede the claim. Explicitly write "I concede this." State what your recommendation becomes without this claim.
+(b) Defend the claim. State specifically which part of the refuting evidence you dispute and why.
 
-YOU HAVE READ: <list of opposing personas' opening files>
-
-YOUR TASK — Round 3.5, steel-man.
-
-In ≤60 words, articulate the strongest version of the view you most oppose — as if you held it. Be generous, not sarcastic. Then in ONE sentence, say why you still disagree.
-
-Format:
-  Steel-man of @<opp-slug>: <60-word generous statement>
-  Why I still disagree: <one sentence>
-
-Write to: <debate_dir>/round3_5/<your-slug>.md
-Reply: "DONE: <slug>"
+Stay in character. Reply with "DONE: concession-<claim_id> — <conceded|contested>".
 ```
 
-Stream as `🛡️  [<slug>] steel-mans @<opp>:\n<content>\n---`.
+**On return (for each):**
+1. Verify concession file exists.
+2. Parse: does it contain "I concede this"? If yes, mark `state.concessions[claim_id] = conceded`; else `contested`.
 
-Mark `Round 3.5 steel-man` complete.
+**On completion:**
+- Mark `state.concessions.status = complete` (even if there were 0 refutations — valid empty case).
+- Print to user: `🤝 Concessions: <N> conceded, <M> contested` or `🤝 No refutations required concessions`.
 
 ---
 
-## Pre-synthesis bucketing (you do this inline)
+## Phase 7 — Draft synthesis (1 agent)
 
-Before calling the synthesizer, bucket the transcript so it gets structured input, not raw text. Read all of `round1/`, `round2/`, `round3/`, `round3_5/`, then build a markdown summary at `debate_dir/_bucketed.md` with these sections:
+**Skip if** `state.draft_synthesis.status == "complete"` AND `<debate_dir>/draft_synthesis.md` exists.
 
-- **CONSENSUS** — claims supported by ≥`CONSENSUS_K` personas (= ceil(N × 0.7); count Round-1 claims + agreement signals from Round-2 rebuttals that *don't* attack the claim)
-- **CONTESTED** — for each contested claim: the claim, who made it, who rebutted it, who conceded, who held firm in Round 3
-- **DISSENTS** — single-voice positions that no one else made but that a serious reader shouldn't dismiss (especially the contrarian's positions)
-- **STEEL-MANS** — paste each persona's Round-3.5 steel-man
+**Dispatch** 1 agent of `subagent_type: "debate-synthesizer"`:
 
-Keep `_bucketed.md` ≤1500 words. This is what the synthesizer reads.
+```
+PASS: 1
+TOPIC_FILE: <absolute path>
+EVIDENCE_FILE: <absolute path>
+POSITIONS_DIR: <absolute path>
+CLAIMS_FILE: <absolute path>
+CHALLENGES_DIR: <absolute path>
+CONCESSIONS_DIR: <absolute path>
+OUTPUT_PATH: <debate_dir>/draft_synthesis.md
+
+Produce the DRAFT synthesis per the schema in your system prompt. All sections required. "Red-team findings incorporated" section says "Pending red-team review." Reply with "DONE: synthesis (pass 1) — verdict=<...>, confidence=<...>".
+```
+
+**On return:**
+1. Verify file exists and parses.
+2. Validate: has Verdict (one of Go/No-Go/More-Evidence), Confidence (low/medium/high), 3-5 risks each with evidence citation, Experiment section with time-box ≤ 14 days, success criterion, and gate.
+3. If malformed: dispatch ONCE more with specific error.
+4. On success: mark `state.draft_synthesis.status = complete`.
+5. Do NOT print the draft to the user — the final will differ.
 
 ---
 
-## Round 4 — Synthesis (1 subagent call)
+## Phase 8 — Red team (1 agent)
 
-Spawn a `debate-synthesizer` subagent:
+**Skip if** `state.red_team.status == "complete"` AND `<debate_dir>/red_team.md` exists.
+
+**Dispatch** 1 agent of `subagent_type: "debate-red-teamer"`:
 
 ```
-TOPIC: <topic>
-N: <N>
-DEBATE_DIR: <debate_dir>
+DRAFT_SYNTHESIS_FILE: <absolute path to draft_synthesis.md>
+EVIDENCE_FILE: <absolute path to evidence.md>
+CLAIMS_FILE: <absolute path to claims.json>
+OUTPUT_PATH: <debate_dir>/red_team.md
 
-You have a pre-bucketed claim summary at: <debate_dir>/_bucketed.md
-You may also Read any file under <debate_dir>/round*/ to verify quotes.
-
-Personas in the room:
-  <one-line list: slug — role — stance_bias>
-
-Produce SYNTHESIS.md per your system-prompt schema. Write to:
-  <debate_dir>/SYNTHESIS.md
-
-Reply with the path and a 2-sentence executive line.
+Read the DRAFT synthesis, evidence, and claims. Do NOT read the opening positions or challenges — fresh eyes. Produce 3-5 overlooked failure modes per the schema in your system prompt. Each must cite specific evidence or specific absence-of-evidence AND propose a minimum-cost check under $500 or 1 week. Reply with "DONE: red-team — <N> failure modes, <M> require checks, verdict: <defensible|flawed|sound>".
 ```
 
-When it returns, `Read` `SYNTHESIS.md` and print it to the user in full, prefixed with `🏛  SYNTHESIS\n=========\n`.
-
-Mark `Round 4 synthesis` complete.
+**On return:**
+1. Verify file exists, has 3-5 failure modes labeled RT1..RT5.
+2. If malformed: dispatch ONCE more.
+3. On success: mark `state.red_team.status = complete`.
 
 ---
 
-## Final report to the user
+## Phase 9 — Final synthesis (1 agent, same type as draft)
 
-End the turn with:
+**Skip if** `state.synthesis.status == "complete"` AND `<debate_dir>/SYNTHESIS.md` exists.
+
+**Dispatch** 1 agent of `subagent_type: "debate-synthesizer"`:
+
+```
+PASS: 2
+TOPIC_FILE: <absolute path>
+EVIDENCE_FILE: <absolute path>
+POSITIONS_DIR: <absolute path>
+CLAIMS_FILE: <absolute path>
+CHALLENGES_DIR: <absolute path>
+CONCESSIONS_DIR: <absolute path>
+RED_TEAM_FILE: <absolute path to red_team.md>
+DRAFT_SYNTHESIS_FILE: <absolute path to draft_synthesis.md>
+OUTPUT_PATH: <debate_dir>/SYNTHESIS.md
+
+Produce the FINAL synthesis. Required: "Red-team findings incorporated" section lists all RT# items from red_team.md with how each was addressed (adjusted / added-check / accepted / rejected-with-reason). The verdict, recommendation, or experiment may change from the draft; if nothing changed, explicitly defend why in the Red-team findings section. Reply with "DONE: synthesis (pass 2) — verdict=<...>, confidence=<...>, red_team_items_addressed=<N>".
+```
+
+**On return:**
+1. Verify SYNTHESIS.md exists and parses.
+2. Validate same schema as draft, PLUS: Red-team findings section lists all RT# from red_team.md.
+3. If malformed: dispatch ONCE more.
+4. On success: mark `state.synthesis.status = complete`.
+
+---
+
+## Phase 10 — Report
+
+Read `<debate_dir>/SYNTHESIS.md` and print the full content to the user prefixed with `🏛  SYNTHESIS\n=========\n`.
+
+Then print the final summary:
 
 ```
 ✅ Debate complete.
 📁 Transcript: <debate_dir>
-🎭 N personas (W withdrew)
-⚔️  M contested claims cross-examined
-🏛  Synthesis: <one-sentence headline from SYNTHESIS.md>
+🎭 <N> participants · <M> openings valid · claims extracted: <K> (sustained <s>, refuted <r>, unknown <u>)
+🛡️  Red team: <failures found> failure modes · verdict: <defensible|flawed|sound>
+🏛  Final: <verdict (Go|No-Go|More-Evidence)> · confidence: <low|medium|high>
+🧪  Experiment: <time-box> days, criterion: <truncated>
+💰  Agent calls: <state.agent_calls>
 ```
 
-Then stop. Do not offer to do more — the user will follow up if they want.
+Do NOT print the full transcript. The debate_dir IS the transcript; users can `cat` it.
+
+**End of turn.** Do not offer follow-ups unless the user asks.
 
 ---
 
-## Failure-mode reference
+## Failure recovery
 
-| Situation | Action |
+| Situation | Orchestrator action |
 |---|---|
-| Subagent times out (>90s no return) | Mark persona `withdrew`, log to `withdrawals.log`, continue |
-| Subagent output fails shape validation | Single retry with stricter prompt, then withdraw |
-| Round quorum < `QUORUM` | Abort, print which withdrew, tell user to retry |
-| Rate limit error from Agent tool | Wait 30s, resume from last completed round (artifacts on disk) |
-| User aborts mid-debate | Leave artifacts in place; they can `Read` `debate_dir/` to inspect |
-| `$ARGUMENTS` is empty/trivial | Ask for a real topic; do not start |
+| Agent doesn't return / tool call errors | Record error in state.json notes; do NOT retry the same prompt — dispatch ONCE more with a corrective prompt |
+| Agent returns malformed output | Validate on read; dispatch ONCE more with specific error citing the schema; after 2 total attempts, abort with user-visible error |
+| Position file missing | Mark that role failed; continue if quorum (≥60% of N) is met |
+| Evidence file has fewer than 5 verified items | Flag "shallow" in state.research.notes; continue — synthesizer will surface in confidence section |
+| Challenge file has no verdict section | Dispatch once more; if still: default to `unknown` and continue |
+| Red team has 0-2 failure modes | Dispatch once more asking for minimum 3; if still: continue with what you got (note in state) |
+| User sends message mid-debate | Finish the current agent dispatch; respond; resume on their next instruction (or they say `/debate --resume <dir>`) |
+| Topic contains sensitive content (payments, personal data) | Proceed; evidence collection will respect robots.txt and WebFetch limits |
 
-## What the user does NOT want
+**What the orchestrator does NOT do:**
+- Timeout enforcement (Claude Code doesn't expose per-agent timeouts)
+- Automatic streaming during an agent call (not supported)
+- Quorum-based "withdrew" flagging (it's just file-existence checks)
+- Rate-limit backoff (dispatch all at once; if the harness rate-limits, individual agents fail and we handle)
 
-- A summary of what you're about to do — just do it and stream progress
-- "It depends" anywhere in the synthesis
-- Diplomatic both-sidesism in the final recommendation
-- More personas than the user requested, or quorum not met
-- A debate where every persona sounds the same
+---
+
+## Collision-safe writes
+
+For every file the orchestrator writes directly (not via subagents):
+1. Write to `<path>.tmp` first via the Write tool
+2. `Bash: mv <path>.tmp <path>` to atomically rename
+3. On re-dispatch (resume), check `<path>` existence before dispatching the agent that would overwrite it
+
+Subagents write directly (their tool access is scoped). If you need to update a file a subagent wrote (e.g., append new evidence from challengers), use the Edit tool with a targeted replacement, not Write (which would overwrite).
+
+---
+
+## Resume semantics
+
+`/debate --resume <dir>`:
+1. Read `<dir>/state.json`. If missing: error, "No debate state at <dir>."
+2. For each `step` with status `complete`, verify its output file still exists at `<dir>/<file>`. If missing: mark pending.
+3. Resume at the first `pending` step. Everything up to that is read from disk.
+4. If every step is `complete`: just print the synthesis and summary; no re-run.
+
+---
+
+## Hard rules for the orchestrator
+
+1. **Never invent an agent output.** If an agent fails to produce the expected file, mark pending and surface.
+2. **Validate on read.** Agents can produce malformed output; the orchestrator catches that, not the harness.
+3. **One retry per failure, max.** Don't loop forever; surface to user if 2 attempts fail.
+4. **State.json is the source of truth.** Every phase completion updates it atomically.
+5. **No chat-only progress reporting.** If a phase changes state, write it; otherwise it didn't happen.
+6. **Honor the user memory.** Build-it-means-files: every artifact is a real file on disk the user can open.
+
+---
+
+## What this command does NOT do (deliberate scope cuts)
+
+- No HTML / PDF rendering — the debate_dir of markdown files IS the output
+- No cost accounting in dollars (we don't know model prices from here) — just agent-call counts
+- No concurrent-writer locking — single-user tool; atomic rename is the discipline
+- No numeric confidence scores — `low | medium | high` with required rationale beats false precision
+- No live streaming of agent output mid-call — we don't have that capability
+
+If any of those matter to you, run multiple debates and reuse the artifacts.

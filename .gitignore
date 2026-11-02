@@ -2,6 +2,17 @@
 debates/*
 !debates/.gitkeep
 
+# User scaffolds — unrelated projects from prior sessions, not part of this plugin
+bindwell/
+book/
+ledgerline/
+narraviz/
+routeswap/
+tabula/
+
+# Scratchpad outputs
+*.tmp
+
 # OS noise
 .DS_Store
 Thumbs.db
